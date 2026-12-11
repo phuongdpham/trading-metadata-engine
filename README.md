@@ -25,6 +25,8 @@ flowchart LR
     CE -->|"orders.triggers.v1<br/>Key: order_id:source_book_seq"| EDGE["MockOrderEdge<br/>Idempotent Dedup Store"]
 ```
 
+For detailed Level 1–3 architecture, threading/memory layout, and failure recovery sequence diagrams, see [docs/architecture.md](docs/architecture.md).
+
 ## Measured Benchmarks & Chaos Results
 
 All numbers below were measured directly on this repository (Intel Core i7-11700K @ 3.60 GHz, Linux, OpenJDK 27 running Java 25 LTS bytecode with `-XX:+UseCompactObjectHeaders`, Go 1.27):
