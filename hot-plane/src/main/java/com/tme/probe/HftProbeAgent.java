@@ -36,11 +36,10 @@ public final class HftProbeAgent implements Agent {
     private final ExecuteOrderDecoder executeOrderDecoder = new ExecuteOrderDecoder();
 
     private final Histogram rawHistogram = new Histogram(1L, HIGHEST_TRACKABLE_NS, 3);
-    private final Histogram[] phaseHistograms = new Histogram[]{
-        new Histogram(1L, HIGHEST_TRACKABLE_NS, 3),
-        new Histogram(1L, HIGHEST_TRACKABLE_NS, 3),
-        new Histogram(1L, HIGHEST_TRACKABLE_NS, 3)
-    };
+    private Histogram scheduledHistogram = null;
+    private boolean scheduledTrackingEnabled = false;
+    private Histogram[] phaseHistograms = null;
+    private boolean phaseTrackingEnabled = false;
     private volatile int activePhase = 0;
 
     private long receivedMessages = 0L;
@@ -97,26 +96,31 @@ public final class HftProbeAgent implements Agent {
 
         final long seqNum;
         final long ingestTsNs;
+        final long exchangeTsNs;
         switch (templateId) {
             case AddOrderDecoder.TEMPLATE_ID -> {
                 addOrderDecoder.wrap(buffer, bodyOffset, blockLength, actingVersion);
                 seqNum = addOrderDecoder.seqNum();
                 ingestTsNs = addOrderDecoder.ingestTsNs();
+                exchangeTsNs = addOrderDecoder.exchangeTsNs();
             }
             case ModifyOrderDecoder.TEMPLATE_ID -> {
                 modifyOrderDecoder.wrap(buffer, bodyOffset, blockLength, actingVersion);
                 seqNum = modifyOrderDecoder.seqNum();
                 ingestTsNs = modifyOrderDecoder.ingestTsNs();
+                exchangeTsNs = modifyOrderDecoder.exchangeTsNs();
             }
             case CancelOrderDecoder.TEMPLATE_ID -> {
                 cancelOrderDecoder.wrap(buffer, bodyOffset, blockLength, actingVersion);
                 seqNum = cancelOrderDecoder.seqNum();
                 ingestTsNs = cancelOrderDecoder.ingestTsNs();
+                exchangeTsNs = cancelOrderDecoder.exchangeTsNs();
             }
             case ExecuteOrderDecoder.TEMPLATE_ID -> {
                 executeOrderDecoder.wrap(buffer, bodyOffset, blockLength, actingVersion);
                 seqNum = executeOrderDecoder.seqNum();
                 ingestTsNs = executeOrderDecoder.ingestTsNs();
+                exchangeTsNs = executeOrderDecoder.exchangeTsNs();
             }
             default -> {
                 return;
@@ -134,10 +138,16 @@ public final class HftProbeAgent implements Agent {
                 warmupComplete = true;
                 steadyStateStartNs = System.nanoTime();
             }
-            final long latencyNs = Math.max(1L, Math.min(HIGHEST_TRACKABLE_NS, System.nanoTime() - ingestTsNs));
-            // O(1) hot-path recording; compute CO-corrected histogram off the hot path via copyCorrectedForCoordinatedOmission
-            rawHistogram.recordValue(latencyNs);
-            phaseHistograms[activePhase].recordValue(latencyNs);
+            final long recvNs = System.nanoTime();
+            final long wireLatencyNs = Math.max(1L, Math.min(HIGHEST_TRACKABLE_NS, recvNs - ingestTsNs));
+            rawHistogram.recordValue(wireLatencyNs);
+            if (scheduledTrackingEnabled) {
+                final long schedLatencyNs = Math.max(1L, Math.min(HIGHEST_TRACKABLE_NS, recvNs - exchangeTsNs));
+                scheduledHistogram.recordValue(schedLatencyNs);
+            }
+            if (phaseTrackingEnabled) {
+                phaseHistograms[activePhase].recordValue(wireLatencyNs);
+            }
             measuredMessages++;
             if (measuredMessages == targetMessages) {
                 steadyStateEndNs = System.nanoTime();
@@ -174,9 +184,27 @@ public final class HftProbeAgent implements Agent {
         return steadyStateEndNs;
     }
 
+    public void enableScheduledLatency() {
+        this.scheduledHistogram = new Histogram(1L, HIGHEST_TRACKABLE_NS, 3);
+        this.scheduledTrackingEnabled = true;
+    }
+
+    public Histogram scheduledHistogram() {
+        return scheduledHistogram;
+    }
+
+    public void enablePhaseTracking() {
+        this.phaseHistograms = new Histogram[]{
+            new Histogram(1L, HIGHEST_TRACKABLE_NS, 3),
+            new Histogram(1L, HIGHEST_TRACKABLE_NS, 3),
+            new Histogram(1L, HIGHEST_TRACKABLE_NS, 3)
+        };
+        this.phaseTrackingEnabled = true;
+    }
+
     public void setActivePhase(final int phase) {
-        if (phase < 0 || phase >= phaseHistograms.length) {
-            throw new IllegalArgumentException("phase out of range: " + phase);
+        if (!phaseTrackingEnabled || phase < 0 || phase >= phaseHistograms.length) {
+            throw new IllegalArgumentException("phase tracking not enabled or phase out of range: " + phase);
         }
         this.activePhase = phase;
     }

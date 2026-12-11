@@ -33,11 +33,11 @@ All numbers below were measured directly on this repository (Intel Core i7-11700
 
 ### Hot Plane (`hot-plane/`)
 
-- **1M-Event Aeron IPC Benchmark (`./gradlew ipcLatencyBench`, `BusySpinIdleStrategy`, `NoOpLock` + idle `AgentInvoker`, `preTouchMappedMemory` + `termBufferSparseFile(false)`, `-Xlog:gc*:stdout`):**
+- **1M-Event Aeron IPC Benchmark (`./gradlew ipcLatencyBench`, unmodified `ThreadingMode.DEDICATED` `BusySpinIdleStrategy`, `NoOpLock` + idle `AgentInvoker`, `preTouchMappedMemory` + `termBufferSparseFile(false)`, `-Xlog:gc*:stdout`):**
   - Throughput: `500,006 events/s` (`2.000 s`, `0` sequence gaps, `0` `BACK_PRESSURED`, `1` `ADMIN_ACTION` term rollover)
   - Steady-State GC Pauses: `0` (`0 ms`, `UseCompactObjectHeaders 1`)
-  - Raw Latency: `p50 = 140 ns`, `p99 = 2,225 ns` (`2.23 us`), `p99.9 = 7,691 ns` (`7.69 us`, down from `8,943 ns` in Phase 1 baseline), `p99.999 = 265,471 ns`, `max = 276,223 ns`
-  - Phase 1 baseline (threaded conductor, default sparse): `p50 = 139 ns`, `p99 = 1,861 ns`, `p99.9 = 8,943 ns`, CO-corrected `p99 = 21,583 ns`, `max = 177,279 ns` (tail spikes at `p99.999` reflect unpinned Linux CFS preemption on a shared workstation).
+  - **Wire + Decode (`recv - actualSendNs`):** `p50 = 123 ns`, `p99 = 507 ns` (`0.51 us`), `p99.9 = 10,255 ns`, `p99.999 = 199,039 ns`, `max = 217,855 ns`
+  - **End-to-End Scheduled / True CO (`recv - scheduledNs`, strict `2,000 ns` cadence, never reset):** `p50 = 160 ns`, `p99 = 2,785 ns` (`2.79 us`), `p99.9 = 24,687 ns`, `p99.999 = 290,559 ns`, `max = 300,543 ns` (tail spikes at `p99.999` reflect unpinned Linux CFS preemption across 5 busy-spinning threads on a shared workstation).
 - **Gap Recovery (`GapRecoveryIntegrationTest`):**
   - Small gap (5 dropped + 3 reordered packets): `5/5` unicast NAKs served, `0` downstream gaps, bit-exact final book hash (`7ad3414a1f352c74`).
   - Large gap (250 consecutive drops): `1` TCP snapshot via buffer-live-before-snapshot, `0` missed updates, bit-exact final depth hash (`b162496b3042b0c8`).

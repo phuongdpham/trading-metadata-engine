@@ -45,6 +45,7 @@ class IpcLatencyZeroGcTest {
 
         // Both producer and probe use dedicated single-threaded Aeron clients (useConductorAgentInvoker + NoOpLock)
         // with preTouchMappedMemory(true) and termBufferSparseFile(false) per official Aeron Best Practices
+        // Unmodified DEDICATED MediaDriver (all 3 driver threads BusySpin, apples-to-apples with Phase 1)
         try (MediaDriver driver = MediaDriver.launch(config.newMediaDriverContext(true));
              Aeron pubAeron = Aeron.connect(config.newSingleThreadedAeronContext());
              Aeron subAeron = Aeron.connect(config.newSingleThreadedAeronContext());
@@ -74,6 +75,7 @@ class IpcLatencyZeroGcTest {
                 WARMUP_EVENTS,
                 MEASURED_EVENTS,
                 EXPECTED_INTERVAL_NS);
+            probe.enableScheduledLatency();
             final IpcPacedFeedAgent producer = new IpcPacedFeedAgent(
                 feedHandler,
                 ipcPub,
@@ -133,15 +135,17 @@ class IpcLatencyZeroGcTest {
             final double durationSec = (probe.steadyStateEndNs() - probe.steadyStateStartNs()) / 1_000_000_000.0;
             final double throughput = MEASURED_EVENTS / durationSec;
 
-            final Histogram raw = probe.rawHistogram();
-            final Histogram co = probe.coCorrectedHistogram();
+            final Histogram wire = probe.rawHistogram();
+            final Histogram wireCo = probe.coCorrectedHistogram();
+            final Histogram sched = probe.scheduledHistogram();
 
             System.out.printf(
-                "=== Aeron IPC Benchmark (1M events, BusySpin, NoOpLock+AgentInvoker, preTouch+nonSparse, CompactHeaders) ===%n"
+                "=== Fair Aeron IPC Benchmark (1M events, unmodified DEDICATED BusySpin, NoOpLock+IdleInvoker, preTouch+nonSparse) ===%n"
                     + "Duration: %.3f s | Throughput: %,.0f events/s | Gaps: %d | BACK_PRESSURED: %d | ADMIN_ACTION: %d%n"
                     + "Steady-State GC Pauses: %d (total GC time: %d ms)%n"
-                    + "Raw Latency (ns):          p50=%,d | p99=%,d | p99.9=%,d | p99.999=%,d | max=%,d%n"
-                    + "CO-Corrected Latency (ns): p50=%,d | p99=%,d | p99.9=%,d | p99.999=%,d | max=%,d%n",
+                    + "Wire+Decode (recv - sendNs) [ns]:      p50=%,d | p99=%,d | p99.9=%,d | p99.999=%,d | max=%,d%n"
+                    + "Wire CO-Corrected (2us) [ns]:          p50=%,d | p99=%,d | p99.9=%,d | p99.999=%,d | max=%,d%n"
+                    + "End-to-End Scheduled (true CO) [ns]:   p50=%,d | p99=%,d | p99.9=%,d | p99.999=%,d | max=%,d%n",
                 durationSec,
                 throughput,
                 probe.sequenceGaps(),
@@ -149,16 +153,21 @@ class IpcLatencyZeroGcTest {
                 feedHandler.adminActionCount(),
                 steadyGcCount,
                 steadyGcTimeMs,
-                raw.getValueAtPercentile(50.0),
-                raw.getValueAtPercentile(99.0),
-                raw.getValueAtPercentile(99.9),
-                raw.getValueAtPercentile(99.999),
-                raw.getMaxValue(),
-                co.getValueAtPercentile(50.0),
-                co.getValueAtPercentile(99.0),
-                co.getValueAtPercentile(99.9),
-                co.getValueAtPercentile(99.999),
-                co.getMaxValue());
+                wire.getValueAtPercentile(50.0),
+                wire.getValueAtPercentile(99.0),
+                wire.getValueAtPercentile(99.9),
+                wire.getValueAtPercentile(99.999),
+                wire.getMaxValue(),
+                wireCo.getValueAtPercentile(50.0),
+                wireCo.getValueAtPercentile(99.0),
+                wireCo.getValueAtPercentile(99.9),
+                wireCo.getValueAtPercentile(99.999),
+                wireCo.getMaxValue(),
+                sched.getValueAtPercentile(50.0),
+                sched.getValueAtPercentile(99.0),
+                sched.getValueAtPercentile(99.9),
+                sched.getValueAtPercentile(99.999),
+                sched.getMaxValue());
 
             assertEquals(0L, steadyGcCount, "Expected 0 GC pauses during steady-state 1M-event IPC run");
         }
@@ -196,6 +205,7 @@ class IpcLatencyZeroGcTest {
 
         private long seqNum = 1L;
         private long nextSendNs = 0L;
+        private long idlePolls = 0L;
 
         private IpcPacedFeedAgent(
             final FeedHandlerAgent feedHandler,
@@ -214,9 +224,6 @@ class IpcLatencyZeroGcTest {
 
         @Override
         public int doWork() {
-            if (conductorInvoker != null && (seqNum & 1023L) == 0L) {
-                conductorInvoker.invoke();
-            }
             if (seqNum > totalEvents) {
                 return 0;
             }
@@ -226,9 +233,14 @@ class IpcLatencyZeroGcTest {
                 nextSendNs = now;
             }
             if (now < nextSendNs) {
+                // Pump single-threaded client conductor only on idle (never spin-hammering before send)
+                if (conductorInvoker != null && (++idlePolls & 4095L) == 0L) {
+                    conductorInvoker.invoke();
+                }
                 return 0;
             }
 
+            // Strict periodic schedule (never reset on stalls) so scheduledHistogram captures true single-counted CO
             final long scheduledNs = nextSendNs;
             nextSendNs += intervalNs;
 
@@ -237,8 +249,8 @@ class IpcLatencyZeroGcTest {
                 publication,
                 MoldUdp64Codec.MSG_ADD_ORDER,
                 seq,
-                scheduledNs,
                 now,
+                scheduledNs,
                 1_000_000L + seq,
                 (int) (seq & 15L),
                 1_000_000L + ((seq & 63L) * 100L),

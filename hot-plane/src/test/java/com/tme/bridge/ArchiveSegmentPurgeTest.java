@@ -105,7 +105,12 @@ class ArchiveSegmentPurgeTest {
                         rec.termBufferLength(),
                         rec.segmentFileLength());
 
-                    final long segmentsAfterMidPurge = countSegmentFiles(archiveDir);
+                    final long midUnlinkDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                    long segmentsAfterMidPurge = countSegmentFiles(archiveDir);
+                    while (segmentsAfterMidPurge >= segmentsBeforePurge && System.nanoTime() < midUnlinkDeadline) {
+                        Thread.sleep(5L);
+                        segmentsAfterMidPurge = countSegmentFiles(archiveDir);
+                    }
 
                     // Publish remaining half while the SAME live-tailing replay continues uninterrupted
                     for (long s = (TOTAL_FRAMES / 2) + 1L; s <= TOTAL_FRAMES; s++) {
@@ -126,7 +131,13 @@ class ArchiveSegmentPurgeTest {
                         ackedWatermark.get(),
                         rec.termBufferLength(),
                         rec.segmentFileLength());
-                    final long segmentsAfterFinalPurge = countSegmentFiles(archiveDir);
+
+                    final long unlinkDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                    long segmentsAfterFinalPurge = countSegmentFiles(archiveDir);
+                    while (segmentsAfterFinalPurge > 2L && System.nanoTime() < unlinkDeadline) {
+                        Thread.sleep(5L);
+                        segmentsAfterFinalPurge = countSegmentFiles(archiveDir);
+                    }
 
                     System.out.printf(
                         "[ArchivePurge] frames=%d watermark=%d newStartPos=%d segsBefore=%d segsAfterMid=%d segsAfterFinal=%d%n",

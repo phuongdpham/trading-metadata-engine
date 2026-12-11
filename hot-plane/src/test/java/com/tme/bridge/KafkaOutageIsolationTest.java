@@ -113,6 +113,7 @@ class KafkaOutageIsolationTest {
                 feedHandler.connectSender(sim.localAddress());
 
                 final HftProbeAgent probe = new HftProbeAgent(probeSub, 1_000L, TOTAL_L3_EVENTS - 1_000L, 0L);
+                probe.enablePhaseTracking();
                 final BookBuilderAgent bookBuilder = BookBuilderAgent.withReplayMerge(
                     aeron,
                     bookArchive,
