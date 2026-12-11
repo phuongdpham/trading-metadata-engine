@@ -16,6 +16,7 @@ import io.aeron.FragmentAssembler;
 import io.aeron.Image;
 import io.aeron.Subscription;
 import io.aeron.archive.client.AeronArchive;
+import io.aeron.archive.client.PersistentSubscription;
 import io.aeron.archive.client.ReplayMerge;
 import io.aeron.logbuffer.BufferClaim;
 import io.aeron.logbuffer.Header;
@@ -36,6 +37,7 @@ public final class BookBuilderAgent implements Agent {
     private final Subscription subscription;
     private final boolean ownsSubscription;
     private final ReplayMerge replayMerge;
+    private final PersistentSubscription persistentSubscription;
     private final ExclusivePublication bookOutPublication;
     private final FragmentAssembler fragmentAssembler;
 
@@ -73,6 +75,7 @@ public final class BookBuilderAgent implements Agent {
         final Subscription subscription,
         final boolean ownsSubscription,
         final ReplayMerge replayMerge,
+        final PersistentSubscription persistentSubscription,
         final ExclusivePublication bookOutPublication,
         final OrderSlab slab,
         final SymbolBook[] books,
@@ -84,6 +87,7 @@ public final class BookBuilderAgent implements Agent {
         this.subscription = subscription;
         this.ownsSubscription = ownsSubscription;
         this.replayMerge = replayMerge;
+        this.persistentSubscription = persistentSubscription;
         this.bookOutPublication = bookOutPublication;
         this.slab = slab;
         this.books = books;
@@ -93,7 +97,7 @@ public final class BookBuilderAgent implements Agent {
         this.resumeStartPosition = initialArchivePosition;
         this.bookSeqNum = initialBookSeqNum;
         this.lastSeqNum = initialLastSeqNum;
-        this.merged = (replayMerge == null);
+        this.merged = (replayMerge == null && persistentSubscription == null);
         this.fragmentAssembler = new FragmentAssembler(this::onFragment);
     }
 
@@ -142,12 +146,69 @@ public final class BookBuilderAgent implements Agent {
             manualSub,
             true,
             merge,
+            null,
             bookOutPublication,
             slab,
             books,
             checkpoint,
             checkpointIntervalEvents,
             startPos,
+            initBookSeq,
+            initLastSeq);
+    }
+
+    /**
+     * Connects BookBuilderAgent via Aeron 1.51+ official PersistentSubscription (supports aeron:ipc and slow-consumer fallback).
+     */
+    public static BookBuilderAgent withPersistentSubscription(
+        final Aeron aeron,
+        final AeronArchive.Context archiveContext,
+        final long recordingId,
+        final String liveChannel,
+        final int liveStreamId,
+        final String replayChannel,
+        final int replayStreamId,
+        final ExclusivePublication bookOutPublication,
+        final int symbolCount,
+        final int maxOrders,
+        final BookCheckpoint checkpoint,
+        final long checkpointIntervalEvents) {
+        final OrderSlab slab = new OrderSlab(maxOrders);
+        final SymbolBook[] books = createSymbolBooks(symbolCount);
+
+        long startPos = PersistentSubscription.FROM_START;
+        long initBookSeq = 0L;
+        long initLastSeq = 0L;
+        if (checkpoint != null && checkpoint.exists()) {
+            final BookCheckpoint.LoadedMetadata meta = checkpoint.loadInto(slab, books);
+            startPos = meta.archivePosition();
+            initBookSeq = meta.bookSeqNum();
+            initLastSeq = meta.lastSeqNum();
+        }
+
+        final PersistentSubscription ps = PersistentSubscription.create(
+            new PersistentSubscription.Context()
+                .aeron(aeron)
+                .ownsAeronClient(false)
+                .recordingId(recordingId)
+                .startPosition(startPos)
+                .liveChannel(liveChannel)
+                .liveStreamId(liveStreamId)
+                .replayChannel(replayChannel)
+                .replayStreamId(replayStreamId)
+                .aeronArchiveContext(archiveContext));
+
+        return new BookBuilderAgent(
+            null,
+            false,
+            null,
+            ps,
+            bookOutPublication,
+            slab,
+            books,
+            checkpoint,
+            checkpointIntervalEvents,
+            startPos == PersistentSubscription.FROM_START ? 0L : startPos,
             initBookSeq,
             initLastSeq);
     }
@@ -163,6 +224,7 @@ public final class BookBuilderAgent implements Agent {
         return new BookBuilderAgent(
             subscription,
             false,
+            null,
             null,
             bookOutPublication,
             new OrderSlab(maxOrders),
@@ -184,6 +246,19 @@ public final class BookBuilderAgent implements Agent {
 
     @Override
     public int doWork() {
+        if (persistentSubscription != null) {
+            // PersistentSubscription assembles fragments internally; pass raw handler without FragmentAssembler
+            final int fragments = persistentSubscription.poll(this::onFragment, FRAGMENT_LIMIT);
+            if (persistentSubscription.hasFailed()) {
+                mergeFailed = true;
+                throw new IllegalStateException("PersistentSubscription failed", persistentSubscription.failureReason());
+            }
+            if (persistentSubscription.isLive()) {
+                merged = true;
+            }
+            return fragments;
+        }
+
         if (!merged) {
             final int fragments = replayMerge.poll(fragmentAssembler, FRAGMENT_LIMIT);
             if (replayMerge.hasFailed()) {
@@ -452,10 +527,13 @@ public final class BookBuilderAgent implements Agent {
 
     @Override
     public void onClose() {
+        if (persistentSubscription != null) {
+            persistentSubscription.close();
+        }
         if (replayMerge != null) {
             replayMerge.close();
         }
-        if (ownsSubscription && !subscription.isClosed()) {
+        if (ownsSubscription && subscription != null && !subscription.isClosed()) {
             subscription.close();
         }
     }

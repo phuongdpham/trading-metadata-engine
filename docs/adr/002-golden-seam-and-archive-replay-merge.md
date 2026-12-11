@@ -25,6 +25,7 @@ The Hot Plane must keep publishing normalized L3 and L1/L2 market data at determ
   - `liveDestination = "aeron:udp?endpoint=localhost:0|control=localhost:40123"`
 - Pinning the recording's exact `session-id` on `replayChannel` ensures the replay image and live MDC image share the same session so `ReplayMerge` transitions cleanly through `ATTEMPT_LIVE_JOIN` to `MERGED` without stalling.
 - `BookCheckpoint` optionally persists `(archivePosition, bookSeqNum, lastSeqNum, trade/volume metadata, active L3 orders)` atomically via `.tmp` + `ATOMIC_MOVE`. On restart, `ReplayMerge` resumes from `archivePosition` rather than byte `0`.
+- `BookBuilderAgent` also provides an Aeron `1.51+` `withPersistentSubscription(...)` factory backed by `io.aeron.archive.client.PersistentSubscription` (polling the raw fragment handler directly without `FragmentAssembler`), enabling archive-to-live recovery directly over `aeron:ipc` with built-in slow-consumer fallback (`PersistentSubscriptionRecoveryTest`: killed at `126,836` of `200,000`, resumed at byte `9,600,000`, reached `isLive=true` with bit-exact hash `88928d9ff845aaad`).
 
 ### 3. Golden Seam: Stream 2001 Archive Live-Tailing Replay + `Action.ABORT`
 - Subscribing `EgressBridgeAgent` directly to live `aeron:ipc` Stream `2001` would cause `Action.ABORT` during a 15-second Kafka outage to fill `term-length / 2` (32 MB) and backpressure `BookBuilderAgent`.
@@ -40,8 +41,8 @@ The Hot Plane must keep publishing normalized L3 and L1/L2 market data at determ
 
 ## Verification Evidence (Phase 2 & Phase 3)
 
-- **Tagged MDC (`TaggedFlowControlTest`):** 100,000 L3 frames (9.6 MB) delivered in `47.3 ms` with a deliberately stalled untagged subscriber attached; `backpressure=0`, healthy `gtag=101` received `100,000` (`gaps=0`), Archive replayed `100,000` (`0` drops).
-- **Mid-Stream Kill + `ReplayMerge` (`ReplayMergeRecoveryTest`):** Killed `BookBuilderAgent` at event `504,684` of `1,000,000`; both checkpoint-assisted (`cpResumePos=42,922,976`) and byte-`0` instances reached `MERGED` with bit-exact final L2/L3 book hash (`684bbe0574ce63c0`) matching the uninterrupted IPC reference book.
+- **Tagged MDC (`TaggedFlowControlTest`):** 100,000 L3 frames (9.6 MB) delivered in `42.1 ms` with a deliberately stalled untagged subscriber attached; `backpressure=0`, healthy `gtag=101` received `100,000` (`gaps=0`), Archive replayed `100,000` (`0` drops).
+- **Mid-Stream Kill + `ReplayMerge` (`ReplayMergeRecoveryTest`):** Killed `BookBuilderAgent` at event `503,833` of `1,000,000`; both checkpoint-assisted (`cpResumePos=42,922,976`) and byte-`0` instances reached `MERGED` with bit-exact final L2/L3 book hash (`684bbe0574ce63c0`) matching the uninterrupted IPC reference book.
 - **15s Redpanda Pause (`KafkaOutageIsolationTest`):** Paused `tme-redpanda` for `15 s` mid-stream over `50,000` L3 events (`100,000` L1+L2 updates):
   - `HftProbeAgent` raw IPC p99: `1,050,623 ns` before pause vs. `1,046,015 ns` during pause (`gaps=0`).
   - `BookBuilderAgent` Stream `2001` backpressure during pause: `0`.

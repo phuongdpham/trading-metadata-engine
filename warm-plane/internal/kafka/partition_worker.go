@@ -43,6 +43,7 @@ type partitionRunner struct {
 	eng     *engine.PriceIndexedEngine
 	dec     codec.Decoder
 	trigBuf []engine.TriggerResult
+	outRecs []*kgo.Record
 	sbeBuf  [128]byte
 
 	batches chan kgo.FetchTopicPartition
@@ -71,6 +72,8 @@ func (r *partitionRunner) run(ctx context.Context) {
 
 func (r *partitionRunner) processBatch(ctx context.Context, batch kgo.FetchTopicPartition) {
 	var maxRec *kgo.Record
+	r.outRecs = r.outRecs[:0]
+
 	for _, rec := range batch.Records {
 		tick, ok := r.decodeTick(rec.Value)
 		if !ok {
@@ -87,18 +90,25 @@ func (r *partitionRunner) processBatch(ctx context.Context, batch kgo.FetchTopic
 			payload := make([]byte, payloadLen)
 			copy(payload, r.sbeBuf[:payloadLen])
 
-			outRec := &kgo.Record{
+			r.outRecs = append(r.outRecs, &kgo.Record{
 				Topic:     r.triggerTopic,
 				Partition: int32(trig.SymbolID) % r.partitionCount,
 				Key:       []byte(trig.IdempotencyKey),
 				Value:     payload,
-			}
-			if err := r.cl.ProduceSync(ctx, outRec).FirstErr(); err != nil {
-				return
-			}
-			r.emittedTriggers.Add(1)
+			})
 		}
 		maxRec = rec
+	}
+
+	if len(r.outRecs) > 0 {
+		// Batch all K triggers from this partition batch into one synchronous flush (no per-trigger RTT stall)
+		if err := r.cl.ProduceSync(ctx, r.outRecs...).FirstErr(); err != nil {
+			return
+		}
+		r.emittedTriggers.Add(int64(len(r.outRecs)))
+		// Clear references so GC can reclaim sent payloads immediately
+		clear(r.outRecs)
+		r.outRecs = r.outRecs[:0]
 	}
 
 	if maxRec != nil {
@@ -195,13 +205,18 @@ func NewPartitionWorkerPool(cfg WorkerConfig) (*PartitionWorkerPool, error) {
 		kgo.ConsumerGroup(cfg.ConsumerGroup),
 		kgo.ConsumeTopics(cfg.InputTopic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
-		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
 		kgo.RecordPartitioner(kgo.ManualPartitioner()),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.OnPartitionsAssigned(pool.onAssigned),
 		kgo.OnPartitionsRevoked(pool.onRevoked),
 		kgo.OnPartitionsLost(pool.onLost),
+	}
+	if cfg.CommitOffsets {
+		// Official franz-go pattern: AutoCommitMarks enables MarkCommitRecords + CommitMarkedOffsets
+		opts = append(opts, kgo.AutoCommitMarks())
+	} else {
+		opts = append(opts, kgo.DisableAutoCommit())
 	}
 
 	cl, err := kgo.NewClient(opts...)
@@ -233,6 +248,7 @@ func (p *PartitionWorkerPool) onAssigned(ctx context.Context, cl *kgo.Client, as
 				cl:              cl,
 				eng:             eng,
 				trigBuf:         make([]engine.TriggerResult, 0, 32),
+				outRecs:         make([]*kgo.Record, 0, 64),
 				batches:         make(chan kgo.FetchTopicPartition, 4),
 				quit:            make(chan struct{}),
 				done:            make(chan struct{}),

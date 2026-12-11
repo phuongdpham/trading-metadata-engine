@@ -15,8 +15,8 @@ Naive Go designs fail under real market-data bursts in three ways:
 ## Decision
 
 ### 1. Partition-Pinned `franz-go` Execution (Zero RxGo, Zero Inter-Stage Channels)
-- `PartitionWorkerPool` (`warm-plane/internal/kafka/partition_worker.go`) consumes `md.l2.updates.v1` using `github.com/twmb/franz-go` with `kgo.BlockRebalanceOnPoll()`, `kgo.DisableAutoCommit()`, and `kgo.OnPartitionsAssigned` / `OnPartitionsRevoked` / `OnPartitionsLost`.
-- **1 Kafka partition = 1 goroutine:** Each assigned partition goroutine exclusively owns its `PriceIndexedEngine`, reusable zero-alloc `codec.Decoder` (`warm-plane/pkg/sbe`), reusable trigger slice, and SBE `TriggerEvent` encode buffer.
+- `PartitionWorkerPool` (`warm-plane/internal/kafka/partition_worker.go`) consumes `md.l2.updates.v1` using `github.com/twmb/franz-go` with `kgo.BlockRebalanceOnPoll()`, `kgo.AutoCommitMarks()` (paired with `MarkCommitRecords` + `CommitMarkedOffsets`, or `DisableAutoCommit()` when simulating uncommitted crashes), and `kgo.OnPartitionsAssigned` / `OnPartitionsRevoked` / `OnPartitionsLost`.
+- **1 Kafka partition = 1 goroutine:** Each assigned partition goroutine exclusively owns its `PriceIndexedEngine`, reusable zero-alloc `codec.Decoder` (`warm-plane/pkg/sbe`), reusable trigger slice, batched `*kgo.Record` output buffer (flushing all triggers per partition batch in one `ProduceSync(ctx, outRecs...)`), and SBE `TriggerEvent` encode buffer.
 - Decoding, price-tree evaluation, OCO sibling cancellation, and SBE trigger serialization execute synchronously inside that partition goroutine with zero per-tick mutexes and zero inter-stage channels.
 
 ### 2. Dual Price-Bucket Generic B-Trees (`O(log M + K)`)

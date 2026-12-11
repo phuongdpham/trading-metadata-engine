@@ -41,8 +41,9 @@ All numbers below were measured directly on this repository (Intel Core i7-11700
   - Large gap (250 consecutive drops): `1` TCP snapshot via buffer-live-before-snapshot, `0` missed updates, bit-exact final depth hash (`b162496b3042b0c8`).
 - **Tagged MDC Flow Control (`TaggedFlowControlTest`):**
   - `100,000` L3 frames (`9.6 MB`) delivered in `42.1 ms` with a deliberately stalled untagged subscriber attached: `backpressure = 0`, `0` Archive drops, `100,000` frames replayed intact.
-- **Mid-Stream Kill + `ReplayMerge` (`ReplayMergeRecoveryTest`):**
-  - Killed `BookBuilderAgent` at event `503,833` of `1,000,000`; both checkpoint-assisted (`resumePos = 42,922,976`) and byte-`0` instances reached `MERGED` with bit-exact final book hash (`684bbe0574ce63c0`) matching the uninterrupted IPC reference book.
+- **Mid-Stream Kill + `ReplayMerge` & `PersistentSubscription` (`ReplayMergeRecoveryTest`, `PersistentSubscriptionRecoveryTest`):**
+  - `ReplayMerge` (UDP manual MDC): killed `BookBuilderAgent` at event `503,833` of `1,000,000`; both checkpoint-assisted (`resumePos = 42,922,976`) and byte-`0` instances reached `MERGED` with bit-exact final book hash (`684bbe0574ce63c0`) matching the uninterrupted IPC reference book.
+  - `PersistentSubscription` (Aeron `1.51+` over `aeron:ipc`): killed `BookBuilderAgent` at event `126,836` of `200,000`; resumed from checkpoint (`resumePos = 9,600,000`), reached `isLive = true` with bit-exact book hash (`88928d9ff845aaad`).
 - **15s Redpanda Outage Isolation (`./gradlew kafkaOutageTest`, `BackoffIdleStrategy` CI mode):**
   - `HftProbeAgent` raw IPC p99: `1,050,623 ns` before pause vs. `1,046,015 ns` during the 15s `docker pause` (`0` gaps; ~1.05 ms baseline reflects `BackoffIdleStrategy`'s 1 ms max park period in dev/CI mode, distinct from the `BusySpinIdleStrategy` IPC benchmark above).
   - `BookBuilderAgent` Stream `2001` backpressure during 15s pause: `0`.
@@ -56,7 +57,9 @@ All numbers below were measured directly on this repository (Intel Core i7-11700
 | Standing Orders | `PriceIndexedEngine` (`O(log M + K)`) | `LinearScanEngine` (`O(N)`) | Speedup |
 |---|---:|---:|---:|
 | `1,000,000` | `50.15 ns/tick` (`19.94M ticks/s`, `0 B/op`, `0 allocs/op`) | `5,590,972 ns/tick` (`178.9 ticks/s`) | `~111,485x` |
-| `2,000,000` | `47.17 ns/tick` (`21.20M ticks/s`, `0 B/op`, `0 allocs/op`) | `10,119,203 ns/tick` (`98.8 ticks/s`) | `~214,526x` |
+| `2,000,000` | `47.17 ns/tick` (`21.20M ticks/s`, `0 B/op`, `0 allocs/op`) | `10,119,203 ns/tick` (`98.82 ticks/s`) | `~214,526x` |
+
+  *Benchmark note (`engine_bench_test.go`): standing orders span `20,000` distinct price buckets per side (`$10..$95` sell-stops, `$105..$190` buy-stops) with ticks oscillating in `$98..$102` (`K = 0` firing so orders remain armed). `PriceIndexedEngine` runs all `50,000 ticks/op`; `LinearScanEngine` samples `100 ticks/op` because `50,000` ticks at `2M` orders (~`10.1 ms/tick`) would take ~8.4 minutes per iteration.*
 
 - **Compound Rule Anchoring (`TestCompoundRuleAnchoringEvaluatesOnlyKCrossedCandidates`):** `10,000` standing orders, `K = 5` price-crossed -> secondary `rollingVol5m` predicate evaluated strictly `5` times.
 - **Live Redpanda Rebalance Idempotency (`TestLiveRedpandaRebalanceIdempotency -race`):** `worker1` emitted `40` uncommitted triggers -> rebalance + takeover by `worker2` emitted `40` -> `MockOrderEdge` consumed `80`, suppressed `40` duplicates via `{order_id}:{source_book_seq}`, accepted `40` unique orders (`0` duplicate executions).

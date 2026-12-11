@@ -190,6 +190,8 @@ func TestLiveRedpandaRebalanceIdempotency(t *testing.T) {
 	for worker2.EmittedTriggers() < totalExpectedOrders && time.Now().Before(deadline2) {
 		time.Sleep(20 * time.Millisecond)
 	}
+	// Give worker2 one commit cycle so AutoCommitMarks + CommitMarkedOffsets flushes committed offsets cleanly
+	time.Sleep(200 * time.Millisecond)
 	cancel2()
 	worker2.Close()
 	<-done2
@@ -197,6 +199,33 @@ func TestLiveRedpandaRebalanceIdempotency(t *testing.T) {
 	if worker2.EmittedTriggers() < totalExpectedOrders {
 		t.Fatalf("worker2 emitted %d triggers after rebalance takeover, want %d",
 			worker2.EmittedTriggers(), totalExpectedOrders)
+	}
+
+	// Phase B2: Start Worker 3 in the SAME consumer group to verify Worker 2 actually committed offsets
+	worker3, err := NewPartitionWorkerPool(WorkerConfig{
+		Brokers:        brokers,
+		InputTopic:     inputTopic,
+		TriggerTopic:   triggerTopic,
+		ConsumerGroup:  group,
+		PartitionCount: numPartitions,
+		SeedOrders:     seeder,
+		CommitOffsets:  true,
+	})
+	if err != nil {
+		t.Fatalf("create worker3: %v", err)
+	}
+	ctx3, cancel3 := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel3()
+	done3 := make(chan struct{})
+	go func() {
+		defer close(done3)
+		_ = worker3.Run(ctx3)
+	}()
+	<-done3
+	worker3.Close()
+	if worker3.ProcessedTicks() != 0 || worker3.EmittedTriggers() != 0 {
+		t.Fatalf("expected worker3 to see 0 uncommitted ticks after worker2 commit, got ticks=%d triggers=%d",
+			worker3.ProcessedTicks(), worker3.EmittedTriggers())
 	}
 
 	// Phase C: MockOrderEdge consumes every trigger record produced by Worker 1 + Worker 2 across the rebalance
