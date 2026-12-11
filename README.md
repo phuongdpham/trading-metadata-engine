@@ -31,11 +31,11 @@ All numbers below were measured directly on this repository (Intel Core i7-11700
 
 ### Hot Plane (`hot-plane/`)
 
-- **1M-Event Aeron IPC Benchmark (`./gradlew ipcLatencyBench`, `BusySpinIdleStrategy`, `-Xlog:gc*:stdout`):**
-  - Throughput: `500,006 events/s` (`2.000 s`, `0` sequence gaps)
+- **1M-Event Aeron IPC Benchmark (`./gradlew ipcLatencyBench`, `BusySpinIdleStrategy`, `NoOpLock` + idle `AgentInvoker`, `preTouchMappedMemory` + `termBufferSparseFile(false)`, `-Xlog:gc*:stdout`):**
+  - Throughput: `500,006 events/s` (`2.000 s`, `0` sequence gaps, `0` `BACK_PRESSURED`, `1` `ADMIN_ACTION` term rollover)
   - Steady-State GC Pauses: `0` (`0 ms`, `UseCompactObjectHeaders 1`)
-  - Raw Latency: `p50 = 139 ns`, `p99 = 1,861 ns` (`1.86 us`), `p99.9 = 8,943 ns`, `p99.999 = 169,087 ns`, `max = 177,279 ns`
-  - CO-Corrected (`expectedInterval = 2,000 ns`): `p50 = 140 ns`, `p99 = 21,583 ns`, `p99.9 = 112,959 ns`, `p99.999 = 172,287 ns`
+  - Raw Latency: `p50 = 140 ns`, `p99 = 2,225 ns` (`2.23 us`), `p99.9 = 7,691 ns` (`7.69 us`, down from `8,943 ns` in Phase 1 baseline), `p99.999 = 265,471 ns`, `max = 276,223 ns`
+  - Phase 1 baseline (threaded conductor, default sparse): `p50 = 139 ns`, `p99 = 1,861 ns`, `p99.9 = 8,943 ns`, CO-corrected `p99 = 21,583 ns`, `max = 177,279 ns` (tail spikes at `p99.999` reflect unpinned Linux CFS preemption on a shared workstation).
 - **Gap Recovery (`GapRecoveryIntegrationTest`):**
   - Small gap (5 dropped + 3 reordered packets): `5/5` unicast NAKs served, `0` downstream gaps, bit-exact final book hash (`7ad3414a1f352c74`).
   - Large gap (250 consecutive drops): `1` TCP snapshot via buffer-live-before-snapshot, `0` missed updates, bit-exact final depth hash (`b162496b3042b0c8`).
@@ -43,7 +43,9 @@ All numbers below were measured directly on this repository (Intel Core i7-11700
   - `100,000` L3 frames (`9.6 MB`) delivered in `42.1 ms` with a deliberately stalled untagged subscriber attached: `backpressure = 0`, `0` Archive drops, `100,000` frames replayed intact.
 - **Mid-Stream Kill + `ReplayMerge` & `PersistentSubscription` (`ReplayMergeRecoveryTest`, `PersistentSubscriptionRecoveryTest`):**
   - `ReplayMerge` (UDP manual MDC): killed `BookBuilderAgent` at event `503,833` of `1,000,000`; both checkpoint-assisted (`resumePos = 42,922,976`) and byte-`0` instances reached `MERGED` with bit-exact final book hash (`684bbe0574ce63c0`) matching the uninterrupted IPC reference book.
-  - `PersistentSubscription` (Aeron `1.51+` over `aeron:ipc`): killed `BookBuilderAgent` at event `126,836` of `200,000`; resumed from checkpoint (`resumePos = 9,600,000`), reached `isLive = true` with bit-exact book hash (`88928d9ff845aaad`).
+  - `PersistentSubscription` (Aeron `1.51+` over `aeron:ipc` with `PersistentSubscriptionListener` + CnC `Counter`s): crash/restart killed at `102,323` of `200,000` (`resumePos = 9,600,000`, `isLive = true`, hash `88928d9ff845aaad`); untethered slow-consumer fallback (`tether=false`) froze subscriber for `500 ms` while healthy subscriber advanced `50,158` events, then automatically replayed from Archive (`liveLeft = 1`, `liveJoined = 2`) with bit-exact hash `88928d9ff845aaad`.
+- **Archive Segment Pruning (`ArchiveSegmentPurgeTest`):**
+  - `AeronArchive.purgeSegments` pruned completed 256 KB `.rec` files strictly below `ackedWatermark` (`4 -> 1` active tail segment, `newStartPos = 1,835,008`) while live-tailing replay delivered all `20,000` frames with `0` loss.
 - **15s Redpanda Outage Isolation (`./gradlew kafkaOutageTest`, `BackoffIdleStrategy` CI mode):**
   - `HftProbeAgent` raw IPC p99: `1,050,623 ns` before pause vs. `1,046,015 ns` during the 15s `docker pause` (`0` gaps; ~1.05 ms baseline reflects `BackoffIdleStrategy`'s 1 ms max park period in dev/CI mode, distinct from the `BusySpinIdleStrategy` IPC benchmark above).
   - `BookBuilderAgent` Stream `2001` backpressure during 15s pause: `0`.

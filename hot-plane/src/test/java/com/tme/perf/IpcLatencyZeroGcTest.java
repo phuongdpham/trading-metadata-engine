@@ -12,7 +12,9 @@ import io.aeron.Subscription;
 import io.aeron.driver.MediaDriver;
 import org.HdrHistogram.Histogram;
 import org.agrona.concurrent.Agent;
+import org.agrona.concurrent.AgentInvoker;
 import org.agrona.concurrent.AgentRunner;
+import org.agrona.concurrent.CountedErrorHandler;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -41,14 +43,23 @@ class IpcLatencyZeroGcTest {
         final DriverConfig config = new DriverConfig(aeronDir, true, true);
         final List<GarbageCollectorMXBean> gcBeans = ManagementFactory.getGarbageCollectorMXBeans();
 
+        // Both producer and probe use dedicated single-threaded Aeron clients (useConductorAgentInvoker + NoOpLock)
+        // with preTouchMappedMemory(true) and termBufferSparseFile(false) per official Aeron Best Practices
         try (MediaDriver driver = MediaDriver.launch(config.newMediaDriverContext(true));
-             Aeron aeron = Aeron.connect(config.newAeronContext());
-             ExclusivePublication ipcPub = aeron.addExclusivePublication(
+             Aeron pubAeron = Aeron.connect(config.newSingleThreadedAeronContext());
+             Aeron subAeron = Aeron.connect(config.newSingleThreadedAeronContext());
+             ExclusivePublication ipcPub = pubAeron.addExclusivePublication(
                  AeronChannels.L3_IPC_CHANNEL, AeronChannels.L3_IPC_STREAM_ID);
-             Subscription ipcSub = aeron.addSubscription(
-                 AeronChannels.L3_IPC_CHANNEL, AeronChannels.L3_IPC_STREAM_ID)) {
+             Subscription ipcSub = subAeron.addSubscription(
+                 AeronChannels.L3_IPC_CHANNEL, AeronChannels.L3_IPC_STREAM_ID);
+             CountedErrorHandler pubErr = DriverConfig.newCountedErrorHandler(pubAeron, "ipc-pub", Throwable::printStackTrace);
+             CountedErrorHandler subErr = DriverConfig.newCountedErrorHandler(subAeron, "ipc-sub", Throwable::printStackTrace)) {
 
-            while (!ipcPub.isConnected()) {
+            final AgentInvoker pubInvoker = pubAeron.conductorAgentInvoker();
+            final AgentInvoker subInvoker = subAeron.conductorAgentInvoker();
+            while (!ipcPub.isConnected() || !ipcSub.isConnected()) {
+                pubInvoker.invoke();
+                subInvoker.invoke();
                 Thread.onSpinWait();
             }
 
@@ -59,12 +70,14 @@ class IpcLatencyZeroGcTest {
                 null);
             final HftProbeAgent probe = new HftProbeAgent(
                 ipcSub,
+                subInvoker,
                 WARMUP_EVENTS,
                 MEASURED_EVENTS,
                 EXPECTED_INTERVAL_NS);
             final IpcPacedFeedAgent producer = new IpcPacedFeedAgent(
                 feedHandler,
                 ipcPub,
+                pubInvoker,
                 WARMUP_EVENTS,
                 WARMUP_EVENTS + MEASURED_EVENTS,
                 EXPECTED_INTERVAL_NS);
@@ -74,10 +87,8 @@ class IpcLatencyZeroGcTest {
             long gcCountAfterSteady = 0L;
             long gcTimeAfterSteady = 0L;
 
-            try (AgentRunner probeRunner = new AgentRunner(
-                     IdleStrategies.busySpin(), Throwable::printStackTrace, null, probe);
-                 AgentRunner prodRunner = new AgentRunner(
-                     IdleStrategies.busySpin(), Throwable::printStackTrace, null, producer)) {
+            try (AgentRunner probeRunner = new AgentRunner(IdleStrategies.busySpin(), subErr, null, probe);
+                 AgentRunner prodRunner = new AgentRunner(IdleStrategies.busySpin(), pubErr, null, producer)) {
                 AgentRunner.startOnThread(probeRunner);
                 AgentRunner.startOnThread(prodRunner);
 
@@ -98,15 +109,15 @@ class IpcLatencyZeroGcTest {
                 gcCountAfterSteady = totalGcCount(gcBeans);
                 gcTimeAfterSteady = totalGcTimeMs(gcBeans);
                 System.out.printf(
-                    "[STEADY_STATE_END] gcCount=%d completed=%s received=%d measured=%d sent=%d backpressure=%d pubPos=%d subConn=%s%n",
+                    "[STEADY_STATE_END] gcCount=%d completed=%s received=%d measured=%d sent=%d bp=%d adminAction=%d availImg=%d%n",
                     gcCountAfterSteady,
                     probe.isCompleted(),
                     probe.receivedMessages(),
                     probe.measuredMessages(),
                     producer.sentCount(),
                     feedHandler.backpressureCount(),
-                    ipcPub.position(),
-                    ipcSub.isConnected());
+                    feedHandler.adminActionCount(),
+                    config.availableImageCount());
             } finally {
                 feedHandler.onClose();
             }
@@ -114,6 +125,8 @@ class IpcLatencyZeroGcTest {
             assertTrue(probe.isCompleted(), "Benchmark did not finish; measured=" + probe.measuredMessages());
             assertEquals(MEASURED_EVENTS, probe.measuredMessages());
             assertEquals(0L, probe.sequenceGaps(), "Expected 0 sequence gaps");
+            assertEquals(0L, feedHandler.backpressureCount(), "Expected 0 BACK_PRESSURED retries");
+            assertTrue(config.availableImageCount() >= 1L, "Expected availableImageHandler to fire");
 
             final long steadyGcCount = gcCountAfterSteady - gcCountBeforeSteady;
             final long steadyGcTimeMs = gcTimeAfterSteady - gcTimeBeforeSteady;
@@ -124,14 +137,16 @@ class IpcLatencyZeroGcTest {
             final Histogram co = probe.coCorrectedHistogram();
 
             System.out.printf(
-                "=== Phase 1 Aeron IPC Benchmark (1,000,000 steady-state events, BusySpin, -XX:+UseCompactObjectHeaders) ===%n"
-                    + "Duration: %.3f s | Throughput: %,.0f events/s | Sequence Gaps: %d%n"
+                "=== Aeron IPC Benchmark (1M events, BusySpin, NoOpLock+AgentInvoker, preTouch+nonSparse, CompactHeaders) ===%n"
+                    + "Duration: %.3f s | Throughput: %,.0f events/s | Gaps: %d | BACK_PRESSURED: %d | ADMIN_ACTION: %d%n"
                     + "Steady-State GC Pauses: %d (total GC time: %d ms)%n"
                     + "Raw Latency (ns):          p50=%,d | p99=%,d | p99.9=%,d | p99.999=%,d | max=%,d%n"
                     + "CO-Corrected Latency (ns): p50=%,d | p99=%,d | p99.9=%,d | p99.999=%,d | max=%,d%n",
                 durationSec,
                 throughput,
                 probe.sequenceGaps(),
+                feedHandler.backpressureCount(),
+                feedHandler.adminActionCount(),
                 steadyGcCount,
                 steadyGcTimeMs,
                 raw.getValueAtPercentile(50.0),
@@ -174,6 +189,7 @@ class IpcLatencyZeroGcTest {
     private static final class IpcPacedFeedAgent implements Agent {
         private final FeedHandlerAgent feedHandler;
         private final ExclusivePublication publication;
+        private final AgentInvoker conductorInvoker;
         private final long warmupEvents;
         private final long totalEvents;
         private final long intervalNs;
@@ -184,11 +200,13 @@ class IpcLatencyZeroGcTest {
         private IpcPacedFeedAgent(
             final FeedHandlerAgent feedHandler,
             final ExclusivePublication publication,
+            final AgentInvoker conductorInvoker,
             final long warmupEvents,
             final long totalEvents,
             final long intervalNs) {
             this.feedHandler = feedHandler;
             this.publication = publication;
+            this.conductorInvoker = conductorInvoker;
             this.warmupEvents = warmupEvents;
             this.totalEvents = totalEvents;
             this.intervalNs = intervalNs;
@@ -196,6 +214,9 @@ class IpcLatencyZeroGcTest {
 
         @Override
         public int doWork() {
+            if (conductorInvoker != null && (seqNum & 1023L) == 0L) {
+                conductorInvoker.invoke();
+            }
             if (seqNum > totalEvents) {
                 return 0;
             }

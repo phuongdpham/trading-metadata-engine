@@ -9,11 +9,13 @@ import io.aeron.archive.ArchiveThreadingMode;
 import io.aeron.archive.ArchivingMediaDriver;
 import io.aeron.archive.client.AeronArchive;
 import io.aeron.archive.codecs.SourceLocation;
+import io.aeron.driver.MediaDriver;
 import org.agrona.collections.MutableInteger;
 import org.agrona.collections.MutableLong;
 
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * Launches ArchivingMediaDriver (when EMBEDDED_DRIVER=true) and starts SourceLocation.LOCAL
@@ -29,8 +31,21 @@ public final class ArchivingDriverMain implements AutoCloseable {
     }
 
     public static ArchivingDriverMain launch(final DriverConfig config, final Path archiveDir) {
+        return launch(config, archiveDir, null, null);
+    }
+
+    public static ArchivingDriverMain launch(
+        final DriverConfig config,
+        final Path archiveDir,
+        final Consumer<MediaDriver.Context> driverCustomizer,
+        final Consumer<Archive.Context> archiveCustomizer) {
         ArchivingMediaDriver launched = null;
         if (config.embeddedDriver()) {
+            final MediaDriver.Context driverCtx = config.newMediaDriverContext(true);
+            if (driverCustomizer != null) {
+                driverCustomizer.accept(driverCtx);
+            }
+
             final Archive.Context archiveCtx = new Archive.Context()
                 .aeronDirectoryName(config.aeronDir())
                 .archiveDir(archiveDir.toFile())
@@ -44,10 +59,11 @@ public final class ArchivingDriverMain implements AutoCloseable {
                 .replicationChannel(AeronChannels.ARCHIVE_REPLICATION_CHANNEL)
                 .threadingMode(config.benchMode() ? ArchiveThreadingMode.DEDICATED : ArchiveThreadingMode.SHARED)
                 .idleStrategySupplier(() -> IdleStrategies.forMode(config.benchMode()));
+            if (archiveCustomizer != null) {
+                archiveCustomizer.accept(archiveCtx);
+            }
 
-            launched = ArchivingMediaDriver.launch(
-                config.newMediaDriverContext(true),
-                archiveCtx);
+            launched = ArchivingMediaDriver.launch(driverCtx, archiveCtx);
         }
         return new ArchivingDriverMain(config, launched);
     }
@@ -78,7 +94,13 @@ public final class ArchivingDriverMain implements AutoCloseable {
             SourceLocation.LOCAL);
     }
 
-    public record RecordingInfo(long recordingId, int sessionId, long startPosition, long stopPosition) {
+    public record RecordingInfo(
+        long recordingId,
+        int sessionId,
+        long startPosition,
+        long stopPosition,
+        int termBufferLength,
+        int segmentFileLength) {
     }
 
     public static RecordingInfo awaitLatestRecording(
@@ -90,6 +112,8 @@ public final class ArchivingDriverMain implements AutoCloseable {
         final MutableInteger foundSession = new MutableInteger(Aeron.NULL_VALUE);
         final MutableLong foundStartPos = new MutableLong(0L);
         final MutableLong foundStopPos = new MutableLong(0L);
+        final MutableInteger foundTermLen = new MutableInteger(0);
+        final MutableInteger foundSegLen = new MutableInteger(0);
 
         final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         while (System.nanoTime() < deadline) {
@@ -105,13 +129,17 @@ public final class ArchivingDriverMain implements AutoCloseable {
                     foundSession.set(sessionId);
                     foundStartPos.set(startPosition);
                     foundStopPos.set(stopPosition);
+                    foundTermLen.set(termBufferLength);
+                    foundSegLen.set(segmentFileLength);
                 });
             if (count > 0 && foundId.get() != Aeron.NULL_VALUE) {
                 return new RecordingInfo(
                     foundId.get(),
                     foundSession.get(),
                     foundStartPos.get(),
-                    foundStopPos.get());
+                    foundStopPos.get(),
+                    foundTermLen.get(),
+                    foundSegLen.get());
             }
             Thread.onSpinWait();
         }

@@ -88,6 +88,7 @@ public final class FeedHandlerAgent implements Agent {
 
     private long publishedCount = 0L;
     private long backpressureCount = 0L;
+    private long adminActionCount = 0L;
     private long nakSentCount = 0L;
     private long snapshotRecoveries = 0L;
 
@@ -158,6 +159,10 @@ public final class FeedHandlerAgent implements Agent {
 
     public long backpressureCount() {
         return backpressureCount;
+    }
+
+    public long adminActionCount() {
+        return adminActionCount;
     }
 
     public long nakSentCount() {
@@ -558,10 +563,18 @@ public final class FeedHandlerAgent implements Agent {
             default -> ADD_ORDER_FRAME_LEN;
         };
 
+        if (encodedLen > publication.maxPayloadLength()) {
+            throw new IllegalArgumentException(
+                "SBE frame length " + encodedLen + " exceeds publication maxPayloadLength " + publication.maxPayloadLength());
+        }
+
         long result;
         while ((result = publication.tryClaim(encodedLen, bufferClaim)) <= 0L) {
-            backpressureCount++;
-            if (result == ExclusivePublication.CLOSED || result == ExclusivePublication.MAX_POSITION_EXCEEDED) {
+            if (result == ExclusivePublication.ADMIN_ACTION) {
+                adminActionCount++;
+            } else if (result == ExclusivePublication.BACK_PRESSURED) {
+                backpressureCount++;
+            } else if (result == ExclusivePublication.CLOSED || result == ExclusivePublication.MAX_POSITION_EXCEEDED) {
                 throw new IllegalStateException("Publication unavailable: " + result);
             }
             if (Thread.currentThread().isInterrupted()) {

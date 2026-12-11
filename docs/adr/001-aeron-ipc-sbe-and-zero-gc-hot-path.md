@@ -20,6 +20,8 @@ We also need a clean boundary between application logic and the Aeron Media Driv
 ### 2. Deterministic Single-Writer Execution (`Agent` + `AgentRunner`)
 - Every Hot-Plane service (`ExchangeSimAgent`, `FeedHandlerAgent`, `BookBuilderAgent`, `HftProbeAgent`, `EgressBridgeAgent`) implements `org.agrona.concurrent.Agent` (`doWork()` duty cycle) scheduled on a dedicated thread via `AgentRunner`.
 - Idle strategy is configurable via `IdleStrategies`: `BusySpinIdleStrategy` for benchmarks, `BackoffIdleStrategy` for dev/CI.
+- Benchmark mode enables `MediaDriver.Context.termBufferSparseFile(false)` and `Aeron.Context.preTouchMappedMemory(true)` so `/dev/shm` term pages are pre-faulted upfront. Dedicated HFT loops can attach via `DriverConfig.newSingleThreadedAeronContext()` (`useConductorAgentInvoker(true)` + `NoOpLock.INSTANCE`), invoking `conductorAgentInvoker().invoke()` only on idle polls to eliminate background conductor threads and client locks.
+- Observability uses `|alias=...` channel labels, non-blocking `availableImageHandler`/`unavailableImageHandler`, CnC-backed `CountedErrorHandler`, and split `BACK_PRESSURED` vs. `ADMIN_ACTION` counters plus `maxPayloadLength()` guards (with fragmented `offer()` fallback on `BookBuilderAgent`).
 - Zero `ExecutorService`, zero synchronized blocks, and zero ad-hoc locks on the hot path.
 - UDP ingress binds and connects `DatagramChannel` so `read(ByteBuffer)` reuses a single direct `ByteBuffer` without allocating a per-packet `InetSocketAddress`.
 

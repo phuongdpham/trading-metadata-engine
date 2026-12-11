@@ -87,6 +87,13 @@ public final class EgressBridgeAgent implements Agent {
     private long lastPersistNs = 0L;
     private long lastRestartAttemptNs = 0L;
 
+    // Optional Archive segment pruning state (prevents unbounded disk growth on Stream 2001)
+    private boolean pruningEnabled = false;
+    private long recordingStartPosition = 0L;
+    private int recordingTermBufferLength = 0;
+    private int recordingSegmentFileLength = 0;
+    private volatile long purgedSegmentsCount = 0L;
+
     private volatile long sentCount = 0L;
     private volatile long ackedCount = 0L;
     private volatile long abortCount = 0L;
@@ -175,6 +182,40 @@ public final class EgressBridgeAgent implements Agent {
         return new KafkaProducer<>(props);
     }
 
+    /**
+     * Enables periodic AeronArchive.purgeSegments() strictly below ackedWatermark to cap Stream 2001 disk usage.
+     */
+    public void enableSegmentPruning(
+        final long initialStartPosition,
+        final int termBufferLength,
+        final int segmentFileLength) {
+        this.recordingStartPosition = initialStartPosition;
+        this.recordingTermBufferLength = termBufferLength;
+        this.recordingSegmentFileLength = segmentFileLength;
+        this.pruningEnabled = termBufferLength > 0 && segmentFileLength > 0;
+    }
+
+    /**
+     * Purges completed Archive segments strictly below safeWatermarkPos; returns new startPosition.
+     */
+    public static long pruneCompletedSegments(
+        final AeronArchive archive,
+        final long recordingId,
+        final long currentStartPos,
+        final long safeWatermarkPos,
+        final int termBufferLength,
+        final int segmentFileLength) {
+        if (safeWatermarkPos <= currentStartPos) {
+            return currentStartPos;
+        }
+        final long newStartPos = AeronArchive.segmentFileBasePosition(
+            currentStartPos, safeWatermarkPos, termBufferLength, segmentFileLength);
+        if (newStartPos <= currentStartPos) {
+            return currentStartPos;
+        }
+        archive.purgeSegments(recordingId, newStartPos);
+        return newStartPos;
+    }
     private void startReplayFrom(final long position) {
         if (replaySubscription == null || replaySubscription.isClosed()) {
             replaySubscription = aeron.addSubscription(replayChannel, replayStreamId);
@@ -186,6 +227,26 @@ public final class EgressBridgeAgent implements Agent {
             replayChannel,
             replayStreamId);
         activeAeronSessionId = (int) activeReplaySessionId;
+    }
+
+    private void maybePruneSegments() {
+        if (!pruningEnabled || ackedWatermark <= recordingStartPosition) {
+            return;
+        }
+        final long newStartPos = AeronArchive.segmentFileBasePosition(
+            recordingStartPosition, ackedWatermark, recordingTermBufferLength, recordingSegmentFileLength);
+        if (newStartPos <= recordingStartPosition) {
+            return;
+        }
+        try {
+            final long purged = archive.purgeSegments(recordingId, newStartPos);
+            if (purged > 0L) {
+                purgedSegmentsCount += purged;
+                recordingStartPosition = newStartPos;
+            }
+        } catch (final ArchiveException ignored) {
+            // Segment may still be referenced by an active replay; retry on next watermark tick
+        }
     }
 
     private void restartReplayFromWatermark() {
@@ -236,6 +297,7 @@ public final class EgressBridgeAgent implements Agent {
 
         work += drainAckedSlots();
         maybePersistWatermark();
+        maybePruneSegments();
         return work;
     }
 
@@ -412,6 +474,10 @@ public final class EgressBridgeAgent implements Agent {
 
     public long replayRestartCount() {
         return replayRestartCount;
+    }
+
+    public long purgedSegmentsCount() {
+        return purgedSegmentsCount;
     }
 
     public int inFlightCount() {

@@ -11,6 +11,7 @@ import io.aeron.logbuffer.Header;
 import org.HdrHistogram.Histogram;
 import org.agrona.DirectBuffer;
 import org.agrona.concurrent.Agent;
+import org.agrona.concurrent.AgentInvoker;
 
 import java.util.concurrent.TimeUnit;
 
@@ -22,6 +23,7 @@ public final class HftProbeAgent implements Agent {
     private static final long HIGHEST_TRACKABLE_NS = TimeUnit.SECONDS.toNanos(10L);
 
     private final Subscription subscription;
+    private final AgentInvoker conductorInvoker;
     private final FragmentAssembler fragmentAssembler;
     private final long warmupMessages;
     private final long targetMessages;
@@ -43,6 +45,7 @@ public final class HftProbeAgent implements Agent {
 
     private long receivedMessages = 0L;
     private long measuredMessages = 0L;
+    private long idlePolls = 0L;
     private long lastSeqNum = 0L;
     private long sequenceGaps = 0L;
     private volatile boolean warmupComplete = false;
@@ -55,7 +58,17 @@ public final class HftProbeAgent implements Agent {
         final long warmupMessages,
         final long targetMessages,
         final long expectedIntervalNs) {
+        this(subscription, null, warmupMessages, targetMessages, expectedIntervalNs);
+    }
+
+    public HftProbeAgent(
+        final Subscription subscription,
+        final AgentInvoker conductorInvoker,
+        final long warmupMessages,
+        final long targetMessages,
+        final long expectedIntervalNs) {
         this.subscription = subscription;
+        this.conductorInvoker = conductorInvoker;
         this.warmupMessages = warmupMessages;
         this.targetMessages = targetMessages;
         this.expectedIntervalNs = expectedIntervalNs;
@@ -64,7 +77,15 @@ public final class HftProbeAgent implements Agent {
 
     @Override
     public int doWork() {
-        return subscription.poll(fragmentAssembler, FRAGMENT_LIMIT);
+        final int fragments = subscription.poll(fragmentAssembler, FRAGMENT_LIMIT);
+        if (fragments > 0) {
+            return fragments;
+        }
+        // Only pump single-threaded client conductor on idle (official Aeron Best Practices)
+        if (conductorInvoker != null && (++idlePolls & 4095L) == 0L) {
+            return conductorInvoker.invoke();
+        }
+        return 0;
     }
 
     private void onFragment(final DirectBuffer buffer, final int offset, final int length, final Header header) {

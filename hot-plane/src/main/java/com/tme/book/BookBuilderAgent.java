@@ -11,18 +11,24 @@ import com.tme.sbe.ModifyOrderDecoder;
 import com.tme.sbe.Side;
 import com.tme.sbe.TopOfBookL1Encoder;
 import io.aeron.Aeron;
+import io.aeron.Counter;
 import io.aeron.ExclusivePublication;
 import io.aeron.FragmentAssembler;
 import io.aeron.Image;
 import io.aeron.Subscription;
 import io.aeron.archive.client.AeronArchive;
 import io.aeron.archive.client.PersistentSubscription;
+import io.aeron.archive.client.PersistentSubscriptionListener;
 import io.aeron.archive.client.ReplayMerge;
 import io.aeron.logbuffer.BufferClaim;
 import io.aeron.logbuffer.Header;
 import org.agrona.DirectBuffer;
 import org.agrona.concurrent.Agent;
 import org.agrona.concurrent.SystemEpochClock;
+import org.agrona.concurrent.UnsafeBuffer;
+
+import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Zero-allocation L3 Order Book builder supporting official Aeron Archive ReplayMerge
@@ -38,7 +44,11 @@ public final class BookBuilderAgent implements Agent {
     private final boolean ownsSubscription;
     private final ReplayMerge replayMerge;
     private final PersistentSubscription persistentSubscription;
+    private final Counter[] ownedCounters;
+    private final AtomicLong psLiveJoinedEvents;
+    private final AtomicLong psLiveLeftEvents;
     private final ExclusivePublication bookOutPublication;
+    private final UnsafeBuffer offerFallbackBuffer = new UnsafeBuffer(ByteBuffer.allocateDirect(4096));
     private final FragmentAssembler fragmentAssembler;
 
     private final OrderSlab slab;
@@ -68,6 +78,7 @@ public final class BookBuilderAgent implements Agent {
     private long publishedL2Count = 0L;
     private long publishedL1Count = 0L;
     private volatile long outBackpressureCount = 0L;
+    private volatile long outAdminActionCount = 0L;
     private long checkpointsWritten = 0L;
     private long resumeStartPosition = 0L;
 
@@ -76,6 +87,9 @@ public final class BookBuilderAgent implements Agent {
         final boolean ownsSubscription,
         final ReplayMerge replayMerge,
         final PersistentSubscription persistentSubscription,
+        final Counter[] ownedCounters,
+        final AtomicLong psLiveJoinedEvents,
+        final AtomicLong psLiveLeftEvents,
         final ExclusivePublication bookOutPublication,
         final OrderSlab slab,
         final SymbolBook[] books,
@@ -88,6 +102,9 @@ public final class BookBuilderAgent implements Agent {
         this.ownsSubscription = ownsSubscription;
         this.replayMerge = replayMerge;
         this.persistentSubscription = persistentSubscription;
+        this.ownedCounters = ownedCounters;
+        this.psLiveJoinedEvents = psLiveJoinedEvents != null ? psLiveJoinedEvents : new AtomicLong(0L);
+        this.psLiveLeftEvents = psLiveLeftEvents != null ? psLiveLeftEvents : new AtomicLong(0L);
         this.bookOutPublication = bookOutPublication;
         this.slab = slab;
         this.books = books;
@@ -147,6 +164,9 @@ public final class BookBuilderAgent implements Agent {
             true,
             merge,
             null,
+            null,
+            null,
+            null,
             bookOutPublication,
             slab,
             books,
@@ -158,7 +178,8 @@ public final class BookBuilderAgent implements Agent {
     }
 
     /**
-     * Connects BookBuilderAgent via Aeron 1.51+ official PersistentSubscription (supports aeron:ipc and slow-consumer fallback).
+     * Connects BookBuilderAgent via Aeron 1.51+ official PersistentSubscription with CnC Counters
+     * and PersistentSubscriptionListener (supports aeron:ipc and untethered slow-consumer fallback).
      */
     public static BookBuilderAgent withPersistentSubscription(
         final Aeron aeron,
@@ -186,6 +207,16 @@ public final class BookBuilderAgent implements Agent {
             initLastSeq = meta.lastSeqNum();
         }
 
+        final String suffix = "rec=" + recordingId + ":stream=" + replayStreamId;
+        final Counter stateCounter = aeron.addCounter(AeronChannels.COUNTER_TYPE_PS_STATE, "ps-state:" + suffix);
+        final Counter liveJoinedCounter = aeron.addCounter(AeronChannels.COUNTER_TYPE_PS_LIVE_JOINED, "ps-live-joined:" + suffix);
+        final Counter liveLeftCounter = aeron.addCounter(AeronChannels.COUNTER_TYPE_PS_LIVE_LEFT, "ps-live-left:" + suffix);
+        final Counter joinDiffCounter = aeron.addCounter(AeronChannels.COUNTER_TYPE_PS_JOIN_DIFF, "ps-join-diff:" + suffix);
+        final Counter[] counters = new Counter[]{stateCounter, liveJoinedCounter, liveLeftCounter, joinDiffCounter};
+
+        final AtomicLong joinedRef = new AtomicLong(0L);
+        final AtomicLong leftRef = new AtomicLong(0L);
+
         final PersistentSubscription ps = PersistentSubscription.create(
             new PersistentSubscription.Context()
                 .aeron(aeron)
@@ -196,13 +227,36 @@ public final class BookBuilderAgent implements Agent {
                 .liveStreamId(liveStreamId)
                 .replayChannel(replayChannel)
                 .replayStreamId(replayStreamId)
-                .aeronArchiveContext(archiveContext));
+                .aeronArchiveContext(archiveContext)
+                .stateCounter(stateCounter)
+                .liveJoinedCounter(liveJoinedCounter)
+                .liveLeftCounter(liveLeftCounter)
+                .joinDifferenceCounter(joinDiffCounter)
+                .listener(new PersistentSubscriptionListener() {
+                    @Override
+                    public void onLiveJoined() {
+                        joinedRef.incrementAndGet();
+                    }
+
+                    @Override
+                    public void onLiveLeft() {
+                        leftRef.incrementAndGet();
+                    }
+
+                    @Override
+                    public void onError(final Exception ex) {
+                        // Non-blocking error callback; terminal failure checked via persistentSubscription.hasFailed()
+                    }
+                }));
 
         return new BookBuilderAgent(
             null,
             false,
             null,
             ps,
+            counters,
+            joinedRef,
+            leftRef,
             bookOutPublication,
             slab,
             books,
@@ -224,6 +278,9 @@ public final class BookBuilderAgent implements Agent {
         return new BookBuilderAgent(
             subscription,
             false,
+            null,
+            null,
+            null,
             null,
             null,
             bookOutPublication,
@@ -409,8 +466,11 @@ public final class BookBuilderAgent implements Agent {
         final long pubTsNs) {
         long result;
         while ((result = bookOutPublication.tryClaim(TOP_OF_BOOK_FRAME_LEN, bufferClaim)) <= 0L) {
-            outBackpressureCount++;
-            if (result == ExclusivePublication.CLOSED || result == ExclusivePublication.MAX_POSITION_EXCEEDED) {
+            if (result == ExclusivePublication.ADMIN_ACTION) {
+                outAdminActionCount++;
+            } else if (result == ExclusivePublication.BACK_PRESSURED) {
+                outBackpressureCount++;
+            } else if (result == ExclusivePublication.CLOSED || result == ExclusivePublication.MAX_POSITION_EXCEEDED) {
                 return;
             }
             if (Thread.currentThread().isInterrupted()) {
@@ -437,10 +497,35 @@ public final class BookBuilderAgent implements Agent {
         final long pubTsNs,
         final short flags) {
         final int frameLen = MessageHeaderEncoder.ENCODED_LENGTH + book.encodedL2PayloadLength();
+        if (frameLen > bookOutPublication.maxPayloadLength()) {
+            // Fallback to fragmented offer() if payload ever exceeds single-frame MTU
+            l2Encoder.wrapAndApplyHeader(offerFallbackBuffer, 0, headerEncoder);
+            book.encodeBookUpdateL2(l2Encoder, seq, archivePos, ingestTsNs, pubTsNs, flags);
+            long res;
+            while ((res = bookOutPublication.offer(offerFallbackBuffer, 0, frameLen)) <= 0L) {
+                if (res == ExclusivePublication.ADMIN_ACTION) {
+                    outAdminActionCount++;
+                } else if (res == ExclusivePublication.BACK_PRESSURED) {
+                    outBackpressureCount++;
+                } else if (res == ExclusivePublication.CLOSED || res == ExclusivePublication.MAX_POSITION_EXCEEDED) {
+                    return;
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                Thread.onSpinWait();
+            }
+            publishedL2Count++;
+            return;
+        }
+
         long result;
         while ((result = bookOutPublication.tryClaim(frameLen, bufferClaim)) <= 0L) {
-            outBackpressureCount++;
-            if (result == ExclusivePublication.CLOSED || result == ExclusivePublication.MAX_POSITION_EXCEEDED) {
+            if (result == ExclusivePublication.ADMIN_ACTION) {
+                outAdminActionCount++;
+            } else if (result == ExclusivePublication.BACK_PRESSURED) {
+                outBackpressureCount++;
+            } else if (result == ExclusivePublication.CLOSED || result == ExclusivePublication.MAX_POSITION_EXCEEDED) {
                 return;
             }
             if (Thread.currentThread().isInterrupted()) {
@@ -461,6 +546,34 @@ public final class BookBuilderAgent implements Agent {
 
     public boolean isMerged() {
         return merged;
+    }
+
+    public boolean isLive() {
+        return persistentSubscription != null ? persistentSubscription.isLive() : merged;
+    }
+
+    public boolean isReplaying() {
+        return persistentSubscription != null && persistentSubscription.isReplaying();
+    }
+
+    public long persistentLiveJoinedCount() {
+        return ownedCounters != null && ownedCounters.length > 1 ? ownedCounters[1].get() : 0L;
+    }
+
+    public long persistentLiveLeftCount() {
+        return ownedCounters != null && ownedCounters.length > 2 ? ownedCounters[2].get() : 0L;
+    }
+
+    public long listenerLiveJoinedCount() {
+        return psLiveJoinedEvents.get();
+    }
+
+    public long listenerLiveLeftCount() {
+        return psLiveLeftEvents.get();
+    }
+
+    public long outAdminActionCount() {
+        return outAdminActionCount;
     }
 
     public boolean isMergeFailed() {
@@ -529,6 +642,13 @@ public final class BookBuilderAgent implements Agent {
     public void onClose() {
         if (persistentSubscription != null) {
             persistentSubscription.close();
+        }
+        if (ownedCounters != null) {
+            for (final Counter c : ownedCounters) {
+                if (c != null && !c.isClosed()) {
+                    c.close();
+                }
+            }
         }
         if (replayMerge != null) {
             replayMerge.close();
