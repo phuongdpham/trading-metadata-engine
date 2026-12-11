@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="com.tme.sbe"
+                   id="1"
+                   version="0"
+                   semanticVersion="1.0.0"
+                   description="Trading Market Data Engine shared SBE binary contract"
+                   byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader" description="Message identifiers and length of message root">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+
+        <composite name="groupSizeEncoding" description="Repeating group dimensions">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint16"/>
+        </composite>
+
+        <enum name="Side" encodingType="uint8" description="Order book side">
+            <validValue name="BID">0</validValue>
+            <validValue name="ASK">1</validValue>
+        </enum>
+
+        <enum name="OrdType" encodingType="uint8" description="Conditional order type">
+            <validValue name="STOP_MARKET">0</validValue>
+            <validValue name="STOP_LIMIT">1</validValue>
+        </enum>
+    </types>
+
+    <!-- L3 ITCH Events (Hot Plane: Streams 1001 & 1002) -->
+    <sbe:message name="AddOrder" id="1" description="L3 ITCH add order">
+        <field name="seqNum" id="1" type="uint64"/>
+        <field name="ingestTsNs" id="2" type="int64"/>
+        <field name="exchangeTsNs" id="3" type="int64"/>
+        <field name="orderId" id="4" type="uint64"/>
+        <field name="priceTicks" id="5" type="int64"/>
+        <field name="qty" id="6" type="int64"/>
+        <field name="symbolId" id="7" type="uint32"/>
+        <field name="side" id="8" type="Side"/>
+    </sbe:message>
+
+    <sbe:message name="ModifyOrder" id="2" description="L3 ITCH modify order">
+        <field name="seqNum" id="1" type="uint64"/>
+        <field name="ingestTsNs" id="2" type="int64"/>
+        <field name="exchangeTsNs" id="3" type="int64"/>
+        <field name="orderId" id="4" type="uint64"/>
+        <field name="newPriceTicks" id="5" type="int64"/>
+        <field name="newQty" id="6" type="int64"/>
+        <field name="symbolId" id="7" type="uint32"/>
+    </sbe:message>
+
+    <sbe:message name="CancelOrder" id="3" description="L3 ITCH cancel order">
+        <field name="seqNum" id="1" type="uint64"/>
+        <field name="ingestTsNs" id="2" type="int64"/>
+        <field name="exchangeTsNs" id="3" type="int64"/>
+        <field name="orderId" id="4" type="uint64"/>
+        <field name="cancelQty" id="5" type="int64"/>
+        <field name="symbolId" id="6" type="uint32"/>
+    </sbe:message>
+
+    <sbe:message name="ExecuteOrder" id="4" description="L3 ITCH execute order">
+        <field name="seqNum" id="1" type="uint64"/>
+        <field name="ingestTsNs" id="2" type="int64"/>
+        <field name="exchangeTsNs" id="3" type="int64"/>
+        <field name="orderId" id="4" type="uint64"/>
+        <field name="execPriceTicks" id="5" type="int64"/>
+        <field name="execQty" id="6" type="int64"/>
+        <field name="matchId" id="7" type="uint64"/>
+        <field name="symbolId" id="8" type="uint32"/>
+    </sbe:message>
+
+    <!-- Normalized L1/L2 Book Updates (Stream 2001 & Kafka md.l2.updates.v1) -->
+    <sbe:message name="TopOfBookL1" id="10" description="Normalized L1 top-of-book quote">
+        <field name="bookSeqNum" id="1" type="uint64"/>
+        <field name="aeronPosition" id="2" type="int64"/>
+        <field name="ingestTsNs" id="3" type="int64"/>
+        <field name="publishTsNs" id="4" type="int64"/>
+        <field name="bestBidTicks" id="5" type="int64"/>
+        <field name="bestBidQty" id="6" type="int64"/>
+        <field name="bestAskTicks" id="7" type="int64"/>
+        <field name="bestAskQty" id="8" type="int64"/>
+        <field name="lastTradeTicks" id="9" type="int64"/>
+        <field name="lastTradeQty" id="10" type="int64"/>
+        <field name="rollingVol5m" id="11" type="int64"/>
+        <field name="symbolId" id="12" type="uint32"/>
+    </sbe:message>
+
+    <sbe:message name="BookUpdateL2" id="11" description="Normalized L2 depth-of-book update">
+        <field name="bookSeqNum" id="1" type="uint64"/>
+        <field name="aeronPosition" id="2" type="int64"/>
+        <field name="ingestTsNs" id="3" type="int64"/>
+        <field name="publishTsNs" id="4" type="int64"/>
+        <field name="lastTradeTicks" id="5" type="int64"/>
+        <field name="rollingVol5m" id="6" type="int64"/>
+        <field name="symbolId" id="7" type="uint32"/>
+        <field name="flags" id="8" type="uint8"/>
+        <group name="bids" id="100" dimensionType="groupSizeEncoding">
+            <field name="priceTicks" id="101" type="int64"/>
+            <field name="qty" id="102" type="int64"/>
+            <field name="orderCount" id="103" type="uint32"/>
+        </group>
+        <group name="asks" id="200" dimensionType="groupSizeEncoding">
+            <field name="priceTicks" id="201" type="int64"/>
+            <field name="qty" id="202" type="int64"/>
+            <field name="orderCount" id="203" type="uint32"/>
+        </group>
+    </sbe:message>
+
+    <!-- Conditional Trigger Output (Kafka orders.triggers.v1) -->
+    <sbe:message name="TriggerEvent" id="20" description="Conditional order trigger event">
+        <field name="triggerSeq" id="1" type="uint64"/>
+        <field name="orderId" id="2" type="uint64"/>
+        <field name="ocoGroupId" id="3" type="uint64"/>
+        <field name="triggerPriceTicks" id="4" type="int64"/>
+        <field name="limitPriceTicks" id="5" type="int64"/>
+        <field name="qty" id="6" type="int64"/>
+        <field name="triggeredTsNs" id="7" type="int64"/>
+        <field name="sourceBookSeq" id="8" type="uint64"/>
+        <field name="symbolId" id="9" type="uint32"/>
+        <field name="side" id="10" type="Side"/>
+        <field name="orderType" id="11" type="OrdType"/>
+    </sbe:message>
+</sbe:messageSchema>

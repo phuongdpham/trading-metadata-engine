@@ -1,0 +1,20 @@
+# Gradle / Java
+hot-plane/.gradle/
+hot-plane/build/
+*.class
+*.jar
+!hot-plane/gradle/wrapper/gradle-wrapper.jar
+*.hprof
+*.log
+
+# Go
+warm-plane/bin/
+warm-plane/*.test
+*.out
+
+# Local Aeron / Archive runtime dirs
+/aeron-archive/
+/dev-shm/
+.idea/
+.vscode/
+.DS_Store

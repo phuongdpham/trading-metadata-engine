@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hot-plane:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: gradle
+
+      - name: Generate SBE & run Hot-Plane unit/integration tests
+        working-directory: hot-plane
+        run: ./gradlew generateSbe test
+
+  warm-plane:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: warm-plane/go.mod
+          check-latest: true
+          cache-dependency-path: warm-plane/go.sum
+
+      - name: Vet & test Warm-Plane with race detector
+        working-directory: warm-plane
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          go vet ./...
+          go test -race -v -count=1 ./...

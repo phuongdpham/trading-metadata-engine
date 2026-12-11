@@ -1,0 +1,181 @@
+package com.tme.probe;
+
+import com.tme.sbe.AddOrderDecoder;
+import com.tme.sbe.CancelOrderDecoder;
+import com.tme.sbe.ExecuteOrderDecoder;
+import com.tme.sbe.MessageHeaderDecoder;
+import com.tme.sbe.ModifyOrderDecoder;
+import io.aeron.FragmentAssembler;
+import io.aeron.Subscription;
+import io.aeron.logbuffer.Header;
+import org.HdrHistogram.Histogram;
+import org.agrona.DirectBuffer;
+import org.agrona.concurrent.Agent;
+
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Local HFT IPC subscriber recording raw and Coordinated-Omission-corrected latencies.
+ */
+public final class HftProbeAgent implements Agent {
+    private static final int FRAGMENT_LIMIT = 64;
+    private static final long HIGHEST_TRACKABLE_NS = TimeUnit.SECONDS.toNanos(10L);
+
+    private final Subscription subscription;
+    private final FragmentAssembler fragmentAssembler;
+    private final long warmupMessages;
+    private final long targetMessages;
+    private final long expectedIntervalNs;
+
+    private final MessageHeaderDecoder headerDecoder = new MessageHeaderDecoder();
+    private final AddOrderDecoder addOrderDecoder = new AddOrderDecoder();
+    private final ModifyOrderDecoder modifyOrderDecoder = new ModifyOrderDecoder();
+    private final CancelOrderDecoder cancelOrderDecoder = new CancelOrderDecoder();
+    private final ExecuteOrderDecoder executeOrderDecoder = new ExecuteOrderDecoder();
+
+    private final Histogram rawHistogram = new Histogram(1L, HIGHEST_TRACKABLE_NS, 3);
+    private final Histogram[] phaseHistograms = new Histogram[]{
+        new Histogram(1L, HIGHEST_TRACKABLE_NS, 3),
+        new Histogram(1L, HIGHEST_TRACKABLE_NS, 3),
+        new Histogram(1L, HIGHEST_TRACKABLE_NS, 3)
+    };
+    private volatile int activePhase = 0;
+
+    private long receivedMessages = 0L;
+    private long measuredMessages = 0L;
+    private long lastSeqNum = 0L;
+    private long sequenceGaps = 0L;
+    private volatile boolean warmupComplete = false;
+    private volatile boolean completed = false;
+    private volatile long steadyStateStartNs = 0L;
+    private volatile long steadyStateEndNs = 0L;
+
+    public HftProbeAgent(
+        final Subscription subscription,
+        final long warmupMessages,
+        final long targetMessages,
+        final long expectedIntervalNs) {
+        this.subscription = subscription;
+        this.warmupMessages = warmupMessages;
+        this.targetMessages = targetMessages;
+        this.expectedIntervalNs = expectedIntervalNs;
+        this.fragmentAssembler = new FragmentAssembler(this::onFragment);
+    }
+
+    @Override
+    public int doWork() {
+        return subscription.poll(fragmentAssembler, FRAGMENT_LIMIT);
+    }
+
+    private void onFragment(final DirectBuffer buffer, final int offset, final int length, final Header header) {
+        headerDecoder.wrap(buffer, offset);
+        final int templateId = headerDecoder.templateId();
+        final int blockLength = headerDecoder.blockLength();
+        final int actingVersion = headerDecoder.version();
+        final int bodyOffset = offset + MessageHeaderDecoder.ENCODED_LENGTH;
+
+        final long seqNum;
+        final long ingestTsNs;
+        switch (templateId) {
+            case AddOrderDecoder.TEMPLATE_ID -> {
+                addOrderDecoder.wrap(buffer, bodyOffset, blockLength, actingVersion);
+                seqNum = addOrderDecoder.seqNum();
+                ingestTsNs = addOrderDecoder.ingestTsNs();
+            }
+            case ModifyOrderDecoder.TEMPLATE_ID -> {
+                modifyOrderDecoder.wrap(buffer, bodyOffset, blockLength, actingVersion);
+                seqNum = modifyOrderDecoder.seqNum();
+                ingestTsNs = modifyOrderDecoder.ingestTsNs();
+            }
+            case CancelOrderDecoder.TEMPLATE_ID -> {
+                cancelOrderDecoder.wrap(buffer, bodyOffset, blockLength, actingVersion);
+                seqNum = cancelOrderDecoder.seqNum();
+                ingestTsNs = cancelOrderDecoder.ingestTsNs();
+            }
+            case ExecuteOrderDecoder.TEMPLATE_ID -> {
+                executeOrderDecoder.wrap(buffer, bodyOffset, blockLength, actingVersion);
+                seqNum = executeOrderDecoder.seqNum();
+                ingestTsNs = executeOrderDecoder.ingestTsNs();
+            }
+            default -> {
+                return;
+            }
+        }
+
+        if (lastSeqNum > 0L && seqNum != lastSeqNum + 1L) {
+            sequenceGaps++;
+        }
+        lastSeqNum = seqNum;
+        receivedMessages++;
+
+        if (receivedMessages > warmupMessages && measuredMessages < targetMessages) {
+            if (!warmupComplete) {
+                warmupComplete = true;
+                steadyStateStartNs = System.nanoTime();
+            }
+            final long latencyNs = Math.max(1L, Math.min(HIGHEST_TRACKABLE_NS, System.nanoTime() - ingestTsNs));
+            // O(1) hot-path recording; compute CO-corrected histogram off the hot path via copyCorrectedForCoordinatedOmission
+            rawHistogram.recordValue(latencyNs);
+            phaseHistograms[activePhase].recordValue(latencyNs);
+            measuredMessages++;
+            if (measuredMessages == targetMessages) {
+                steadyStateEndNs = System.nanoTime();
+                completed = true;
+            }
+        }
+    }
+
+    public boolean isWarmupComplete() {
+        return warmupComplete;
+    }
+
+    public boolean isCompleted() {
+        return completed;
+    }
+
+    public long receivedMessages() {
+        return receivedMessages;
+    }
+
+    public long measuredMessages() {
+        return measuredMessages;
+    }
+
+    public long sequenceGaps() {
+        return sequenceGaps;
+    }
+
+    public long steadyStateStartNs() {
+        return steadyStateStartNs;
+    }
+
+    public long steadyStateEndNs() {
+        return steadyStateEndNs;
+    }
+
+    public void setActivePhase(final int phase) {
+        if (phase < 0 || phase >= phaseHistograms.length) {
+            throw new IllegalArgumentException("phase out of range: " + phase);
+        }
+        this.activePhase = phase;
+    }
+
+    public Histogram phaseHistogram(final int phase) {
+        return phaseHistograms[phase];
+    }
+
+    public Histogram rawHistogram() {
+        return rawHistogram;
+    }
+
+    public Histogram coCorrectedHistogram() {
+        return expectedIntervalNs > 0L
+            ? rawHistogram.copyCorrectedForCoordinatedOmission(expectedIntervalNs)
+            : rawHistogram.copy();
+    }
+
+    @Override
+    public String roleName() {
+        return "hft-probe";
+    }
+}
